@@ -22,7 +22,7 @@ data class MembershipChallenge(
 
 /** Stores membership state and exchanges short-lived verification challenges with the API. */
 object MembershipRepository {
-    // Re-enable after the public HTTPS membership API and Telegram bot are configured.
+    // Keep verification available for later, but do not gate app access for now.
     private const val ENFORCEMENT_ENABLED = false
     private const val TAG = "VPN_MEMBERSHIP"
     private const val ACCESS_PREFERENCES = "vpn_membership_access"

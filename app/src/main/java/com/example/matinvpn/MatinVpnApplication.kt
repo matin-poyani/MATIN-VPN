@@ -1,7 +1,7 @@
 package com.example.matinvpn
 
-import Models.CrashReportStore
 import Models.AppUpdateWorker
+import Models.CrashReportStore
 import Models.TelemetryReportRepository
 import Models.TelemetryReportWorker
 import android.app.Application
@@ -12,6 +12,7 @@ import kotlin.system.exitProcess
 class MatinVpnApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        CrashReportStore.clear(this)
         try {
             AppUpdateWorker.schedule(this)
         } catch (error: Exception) {
@@ -28,13 +29,6 @@ class MatinVpnApplication : Application() {
         }
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            try {
-                CrashReportStore.save(this, thread, error)
-            } catch (writeError: Exception) {
-                Log.e("VPN_CRASH", "Could not save crash report", writeError)
-            } catch (writeError: OutOfMemoryError) {
-                System.err.println("Could not save crash report after an out-of-memory error")
-            }
             try {
                 TelemetryReportRepository.recordError(this, error)
             } catch (reportError: Exception) {

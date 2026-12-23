@@ -17,14 +17,18 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.SNIHostName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 
 /** Runs bounded Xray probes, caches successful results, and classifies connection failures. */
 object XrayDiagnostics {
     const val MAX_CONCURRENT_TESTS = 128
-    const val SAFE_CONCURRENT_TESTS = 8
+    const val MAX_XRAY_WORKERS = 128
+    internal val scanDispatcher = Dispatchers.IO.limitedParallelism(MAX_XRAY_WORKERS)
     private const val TAG = "VPN_DIAG"
     private const val TEST_HOST = "www.gstatic.com"
     private const val TEST_PATH = "/generate_204"
+    private const val PROBE_TIMEOUT_MS = 3_500
 
     /** Results shown to the user; a negative Xray delay indicates a failed probe. */
     data class ConfigTestResult(
@@ -38,7 +42,32 @@ object XrayDiagnostics {
     private const val CACHE_TTL_MS = 5 * 60 * 1000L
 
     internal fun safeWorkerCount(candidateCount: Int): Int =
-        candidateCount.coerceAtLeast(0).coerceAtMost(SAFE_CONCURRENT_TESTS)
+        candidateCount.coerceAtLeast(0).coerceAtMost(MAX_XRAY_WORKERS)
+
+    internal suspend fun testConfigSafely(
+        tcpPingMs: Long?,
+        onMemoryPressure: () -> Unit,
+        reportFailure: (String, Throwable?) -> Unit = { message, error ->
+            if (error == null) Log.e(TAG, message) else Log.e(TAG, message, error)
+        },
+        probe: suspend () -> ConfigTestResult
+    ): ConfigTestResult = try {
+        probe().also { result ->
+            if (result.error == "memory_pressure") onMemoryPressure()
+        }
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: OutOfMemoryError) {
+        onMemoryPressure()
+        reportFailure("Server probe stopped because the process is low on memory", null)
+        ConfigTestResult(-1L, tcpPingMs ?: -1L, "memory_pressure")
+    } catch (error: LinkageError) {
+        reportFailure("Server probe failed because the native core is unavailable", error)
+        ConfigTestResult(-1L, tcpPingMs ?: -1L, "native_core_unavailable")
+    } catch (error: Exception) {
+        reportFailure("Server probe failed safely cause=${error.javaClass.simpleName}", error)
+        ConfigTestResult(-1L, tcpPingMs ?: -1L, errorCategory(error))
+    }
 
     fun cachedSuccess(context: Context, link: String, nowMs: Long = System.currentTimeMillis()): ConfigTestResult? {
         val preferences = context.getSharedPreferences(CACHE_NAME, Context.MODE_PRIVATE)
@@ -139,6 +168,9 @@ object XrayDiagnostics {
             ConfigTestResult(-1L, tcpPingMs, "native_core_unavailable").also {
                 recordProbe(context, link, false, null)
             }
+        } catch (error: OutOfMemoryError) {
+            Log.e(TAG, "Xray probe stopped because the process is low on memory")
+            ConfigTestResult(-1L, tcpPingMs, "memory_pressure")
         } finally {
             try {
                 controller?.stopLoop()
@@ -146,6 +178,8 @@ object XrayDiagnostics {
                 Log.w(TAG, "Diagnostic Xray shutdown failed cause=${e.javaClass.simpleName}")
             } catch (error: LinkageError) {
                 Log.e(TAG, "Diagnostic Xray native shutdown failed", error)
+            } catch (error: OutOfMemoryError) {
+                Log.e(TAG, "Xray native shutdown skipped because the process is low on memory")
             }
         }
     }
@@ -185,7 +219,7 @@ object XrayDiagnostics {
 
     private fun probeThroughSocks(socksPort: Int): Int {
         Socket().use { socket ->
-            socket.soTimeout = 7_000
+            socket.soTimeout = PROBE_TIMEOUT_MS
             socket.connect(InetSocketAddress("127.0.0.1", socksPort), 2_000)
             val input = DataInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
@@ -219,7 +253,7 @@ object XrayDiagnostics {
             val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                 .createSocket(socket, TEST_HOST, 443, true) as SSLSocket
             sslSocket.use { tls ->
-                tls.soTimeout = 7_000
+                tls.soTimeout = PROBE_TIMEOUT_MS
                 val parameters: SSLParameters = tls.sslParameters
                 parameters.endpointIdentificationAlgorithm = "HTTPS"
                 parameters.serverNames = listOf(SNIHostName(TEST_HOST))
@@ -252,7 +286,7 @@ object XrayDiagnostics {
     private class ProbeFailure(val category: String) : IOException(category)
 
     /** Measures a bounded TCP connection time; it is not the Xray tunnel RTT. */
-    fun measureTcpPing(link: String, timeoutMs: Int = 900): Long {
+    fun measureTcpPing(link: String, timeoutMs: Int = 600): Long {
         val endpoint = XrayConfigBuilder.endpoint(link) ?: return -1L
         return try {
             val start = System.nanoTime()

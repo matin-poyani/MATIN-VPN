@@ -52,6 +52,9 @@ val hasReleaseSigning = listOf(
     releaseKeyAlias,
     releaseKeyPassword
 ).all { it.isNotBlank() }
+val isAppBundleRequested = gradle.startParameter.taskNames.any {
+    it.substringAfterLast(':').startsWith("bundle", ignoreCase = true)
+}
 val escapedSubscriptionUrl = vpnSubscriptionUrl
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
@@ -96,6 +99,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+        }
         release {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("matinRelease")
@@ -106,6 +112,14 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+    }
+    splits {
+        abi {
+            isEnable = !isAppBundleRequested
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            isUniversalApk = true
         }
     }
     compileOptions {

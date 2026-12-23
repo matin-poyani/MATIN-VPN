@@ -15,7 +15,6 @@ import Models.CommunityServerRanking
 import Models.ProbeReportWorker
 import Models.VpnUiPreferences
 import Models.VerifiedServerStore
-import Models.CrashReportStore
 import Models.MembershipRepository
 import Models.MembershipStatus
 import android.app.Activity
@@ -37,22 +36,39 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.RadioButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -64,11 +80,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.window.DialogProperties
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Pages kept in the app's local back stack. */
 private enum class VpnPage {
@@ -77,19 +95,27 @@ private enum class VpnPage {
     SETTINGS
 }
 
+private enum class CommunityMark {
+    ADMIN,
+    TELEGRAM,
+    INSTAGRAM
+}
+
 /** Hosts the Compose VPN screen and coordinates Android activity/service lifecycle events. */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppUpdateRepository.setCheckPending(this, true)
         MembershipRepository.applyGateMigration(this)
+        val suggestCommunityOnLaunch = savedInstanceState == null &&
+            VpnUiPreferences.recordLaunchAndShouldSuggestMembership(this)
         setContent {
             com.example.matinvpn.ui.theme.MATINVPNTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    VpnScreen()
+                    VpnScreen(suggestCommunityOnLaunch)
                 }
             }
         }
@@ -99,7 +125,7 @@ class MainActivity : ComponentActivity() {
 
 /** Renders the app pages and owns their navigation, server selection, and connection state. */
 @Composable
-fun VpnScreen() {
+fun VpnScreen(suggestCommunityOnLaunch: Boolean = false) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -119,6 +145,9 @@ fun VpnScreen() {
     var isLoading by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
     var testProgress by remember { mutableStateOf("") }
+    var scanTotal by remember { mutableIntStateOf(0) }
+    var scanCompleted by remember { mutableIntStateOf(0) }
+    var scanHealthy by remember { mutableIntStateOf(0) }
     var serversList by remember { mutableStateOf<List<VpnServer>>(emptyList()) }
     var selectedServer by remember { mutableStateOf<VpnServer?>(null) }
     var bootstrapServer by remember { mutableStateOf<VpnServer?>(null) }
@@ -141,9 +170,10 @@ fun VpnScreen() {
     var currentPage by remember { mutableStateOf(VpnPage.HOME) }
     var pageBackStack by remember { mutableStateOf(emptyList<VpnPage>()) }
     var countryMenuExpanded by remember { mutableStateOf(false) }
+    var serverSearchQuery by remember { mutableStateOf("") }
     var scanRequest by remember { mutableIntStateOf(0) }
     var showScanPrompt by remember { mutableStateOf(false) }
-    var pendingCrashReport by remember { mutableStateOf<String?>(null) }
+    var showCommunityPrompt by remember { mutableStateOf(false) }
     var membershipVerified by remember { mutableStateOf(MembershipRepository.isVerified(context)) }
     var membershipChecking by remember { mutableStateOf(false) }
     var bootstrapChannelOpened by remember { mutableStateOf(false) }
@@ -151,6 +181,26 @@ fun VpnScreen() {
         mutableStateOf("برای دسترسی به تلگرام، ابتدا اتصال موقت VPN را برقرار کنید.")
     }
     var vpnUpdateChecked by remember { mutableStateOf(persistedVpnState == "connected") }
+    val isServerTestInProgress =
+        isLoading || isTesting || isTestingSelectedConfig || testingServerId != null
+
+    LaunchedEffect(
+        suggestCommunityOnLaunch,
+        updateCheckComplete,
+        requiredUpdate,
+        isLoading,
+        showScanPrompt
+    ) {
+        if (
+            suggestCommunityOnLaunch &&
+            updateCheckComplete &&
+            requiredUpdate == null &&
+            !isLoading &&
+            !showScanPrompt
+        ) {
+            showCommunityPrompt = true
+        }
+    }
 
     suspend fun refreshAppUpdate(blockUntilChecked: Boolean) {
         if (blockUntilChecked) {
@@ -318,6 +368,16 @@ fun VpnScreen() {
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            if (isServerTestInProgress) {
+                pendingConfigLink = null
+                pendingBootstrapConnection = false
+                Toast.makeText(
+                    context,
+                    "تست Xray در حال انجام است؛ پس از پایان تست دوباره وصل شوید.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@rememberLauncherForActivityResult
+            }
             startVpnService(
                 context,
                 pendingConfigLink ?: selectedServer?.configLink,
@@ -332,6 +392,16 @@ fun VpnScreen() {
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        if (isServerTestInProgress) {
+            pendingConfigLink = null
+            pendingBootstrapConnection = false
+            Toast.makeText(
+                context,
+                "تست Xray در حال انجام است؛ پس از پایان تست دوباره وصل شوید.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return@rememberLauncherForActivityResult
+        }
         if (!granted) {
             Log.w("VPN_DIAG", "Notification permission denied; disconnect remains available in the app")
         }
@@ -389,6 +459,14 @@ fun VpnScreen() {
 
     /** Requests Android VPN permission, then starts the service with the selected config. */
     fun requestVpnConnection(configLink: String?, bootstrap: Boolean = false) {
+        if (isServerTestInProgress) {
+            Toast.makeText(
+                context,
+                "تست Xray در حال انجام است؛ پس از پایان تست اتصال ممکن می‌شود.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         if (configLink.isNullOrBlank()) {
             Toast.makeText(context, "سرور اتصال اولیه در دسترس نیست.", Toast.LENGTH_SHORT).show()
             return
@@ -529,9 +607,6 @@ fun VpnScreen() {
         )
         if (scanRequest == 0 && VpnUiPreferences.initialScanAttempted(context)) {
             isLoading = true
-            pendingCrashReport = withContext(Dispatchers.IO) {
-                CrashReportStore.read(context)
-            }
             serversList = withContext(Dispatchers.IO) {
                 VerifiedServerStore.load(context)
             }
@@ -545,7 +620,7 @@ fun VpnScreen() {
                 "فهرست سرورهای تأییدشده از ذخیرهٔ قبلی بارگذاری شد."
             }
             isLoading = false
-            showScanPrompt = pendingCrashReport == null
+            showScanPrompt = !isConnected
             return@LaunchedEffect
         }
         if (scanRequest == 0) {
@@ -598,74 +673,60 @@ fun VpnScreen() {
             uniqueCandidates.filterNot { it.configLink in cachedLinks }
                 .filter { XrayConfigBuilder.endpoint(it.configLink) != null }
         }
-        val fastBatch = unverifiedCandidates.take(20)
-        val tcpResults = withContext(Dispatchers.IO) {
-            val tcpSemaphore = Semaphore(20)
-            coroutineScope {
-                fastBatch.map { server ->
-                    async {
-                        tcpSemaphore.withPermit {
-                            Triple(
-                                server,
-                                XrayDiagnostics.measureTcpPing(server.configLink, timeoutMs = 700),
-                                true
-                            )
-                        }
-                    }
-                }
-                    .awaitAll()
-            }
-        }
-        val rankedCandidates = tcpResults
-            .filter { it.third }
-            .sortedWith(
-                compareBy<Triple<VpnServer, Long, Boolean>> { if (it.second >= 0) 0 else 1 }
-                    .thenBy { if (it.second >= 0) it.second else Long.MAX_VALUE }
-            )
-        val tcpReachableCount = rankedCandidates.count { it.second >= 0 }
-        val remainingCandidates = unverifiedCandidates.drop(fastBatch.size)
         Log.i(
             "VPN_DIAG",
-            "Fast screening complete total=${uniqueCandidates.size} cached=${cachedCandidates.size} preverified=${unverifiedCandidates.size} tcpRanked=${rankedCandidates.size} reachable=$tcpReachableCount"
+            "Xray scan starting total=${uniqueCandidates.size} cached=${cachedCandidates.size} pending=${unverifiedCandidates.size} workers=${XrayDiagnostics.MAX_XRAY_WORKERS}"
         )
-        val testCandidates: List<Pair<VpnServer, Long?>> =
-            rankedCandidates.filter { it.second >= 0 }.map { it.first to it.second } +
-                remainingCandidates.map { it to null } +
-                rankedCandidates.filter { it.second < 0 }.map { it.first to it.second }
-        val boundedTestCandidates = testCandidates.take(XrayDiagnostics.MAX_CONCURRENT_TESTS)
-        testProgress =
-            "۲۰ نامزد سریع · تا ${XrayDiagnostics.SAFE_CONCURRENT_TESTS} تست Xray هم‌زمان"
+        val testCandidates = unverifiedCandidates.map { it to null }
+        scanTotal = testCandidates.size
+        scanCompleted = 0
+        scanHealthy = cachedCandidates.size
+        testProgress = "تا ${XrayDiagnostics.MAX_XRAY_WORKERS} تست Xray هم‌زمان"
 
         var completedTests = 0
         var passedTests = cachedCandidates.size
         val results = Channel<Pair<VpnServer, XrayDiagnostics.ConfigTestResult>>(
             capacity = Channel.UNLIMITED
         )
-        coroutineScope {
+        val scanMemoryPressure = AtomicBoolean(false)
+        supervisorScope {
             val candidates = Channel<Pair<VpnServer, Long?>>(Channel.UNLIMITED)
-            boundedTestCandidates.forEach { candidates.send(it) }
+            testCandidates.forEach { candidates.send(it) }
             candidates.close()
-            repeat(XrayDiagnostics.safeWorkerCount(boundedTestCandidates.size)) {
+            repeat(XrayDiagnostics.safeWorkerCount(testCandidates.size)) {
                 launch {
                     for ((server, tcpPingMs) in candidates) {
-                        val result = withContext(Dispatchers.IO) {
-                            XrayDiagnostics.testConfig(
-                                context,
-                                server.configLink,
-                                "auto",
-                                tcpPingMs
+                        val result = when {
+                            scanMemoryPressure.get() -> XrayDiagnostics.ConfigTestResult(
+                                -1L,
+                                tcpPingMs ?: -1L,
+                                "skipped_memory_pressure"
                             )
+                            else -> XrayDiagnostics.testConfigSafely(
+                                tcpPingMs,
+                                onMemoryPressure = { scanMemoryPressure.set(true) }
+                            ) {
+                                withContext(XrayDiagnostics.scanDispatcher) {
+                                    XrayDiagnostics.testConfig(
+                                        context,
+                                        server.configLink,
+                                        "auto",
+                                        tcpPingMs
+                                    )
+                                }
+                            }
                         }
                         results.send(server to result)
                     }
                 }
             }
-            repeat(boundedTestCandidates.size) {
+            repeat(testCandidates.size) {
                 val (candidate, result) = results.receive()
                 completedTests++
                 verifiedSoFar.removeAll { it.first.configLink == candidate.configLink }
                 if (result.xrayDelayMs >= 0) {
                     passedTests++
+                    scanHealthy = passedTests
                     val verifiedServer = candidate.copy(configPingMs = result.xrayDelayMs)
                     verifiedSoFar.add(verifiedServer to result)
                     if (
@@ -684,6 +745,7 @@ fun VpnScreen() {
                 }
                 testProgress =
                     "$completedTests/${testCandidates.size} · سالم: $passedTests"
+                scanCompleted = completedTests
             }
         }
         results.close()
@@ -720,13 +782,17 @@ fun VpnScreen() {
             else ->
                 "تست واقعی ناموفق (${selectedProbe.error ?: "unknown"}) · پینگ TCP ${formatPing(selectedProbe.tcpPingMs)}"
         }
+        if (scanMemoryPressure.get()) {
+            configTestResult =
+                "اسکن به‌دلیل کمبود حافظه متوقف شد؛ نتیجه‌های تکمیل‌شده ذخیره شدند. برنامه را ببندید و دوباره تلاش کنید."
+        }
 
         if (best != null && autoSelectEnabled && !manuallySelectedServer) {
             selectedServer = best
         } else if (best == null && autoSelectEnabled) {
             Log.w(
                 "VPN_DIAG",
-                "Automatic connection skipped: ${boundedTestCandidates.size} unique configs tested, none passed the HTTPS-through-SOCKS probe"
+                "Automatic connection skipped: ${testCandidates.size} unique configs tested, none passed the HTTPS-through-SOCKS probe"
             )
             Toast.makeText(
                 context,
@@ -905,14 +971,32 @@ fun VpnScreen() {
         .map { ServerLocationFormatter.format(it.title).second }
         .distinct()
         .sorted()
-    val visibleServers = serversList.filter { serverMatchesCountry(it, preferredCountry) }
+    val visibleServers = serversList.filter { server ->
+        serverMatchesCountry(server, preferredCountry) &&
+            (serverSearchQuery.isBlank() ||
+                server.title.contains(serverSearchQuery, ignoreCase = true) ||
+                ServerLocationFormatter.format(server.title).second.contains(
+                    serverSearchQuery,
+                    ignoreCase = true
+                ))
+    }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
       Column(
-        modifier = Modifier.fillMaxSize().padding(
+        modifier = Modifier.fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        MaterialTheme.colorScheme.background,
+                        MaterialTheme.colorScheme.surface,
+                        MaterialTheme.colorScheme.background
+                    )
+                )
+            )
+            .padding(
             start = 18.dp,
             end = 18.dp,
-            top = 32.dp,
+            top = 22.dp,
             bottom = 14.dp
         ),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -922,20 +1006,28 @@ fun VpnScreen() {
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = if (!membershipVerified) {
-                        "عضویت در کانال"
-                    } else {
-                        when (currentPage) {
-                            VpnPage.HOME -> "MATIN VPN"
-                            VpnPage.SERVERS -> "سرورها و کشورها"
-                            VpnPage.SETTINGS -> "تنظیمات"
-                        }
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
-                )
+                if (membershipVerified && currentPage == VpnPage.HOME) {
+                    Image(
+                        painter = painterResource(R.drawable.matin_launcher_art),
+                        contentDescription = "لوگوی MATIN VPN",
+                        modifier = Modifier.size(52.dp)
+                    )
+                } else {
+                    Text(
+                        text = if (!membershipVerified) {
+                            "عضویت در کانال"
+                        } else {
+                            when (currentPage) {
+                                VpnPage.HOME -> ""
+                                VpnPage.SERVERS -> "سرورها و کشورها"
+                                VpnPage.SETTINGS -> "تنظیمات"
+                            }
+                        },
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 Text(
                     text = if (!membershipVerified) {
                         "اول اتصال موقت، سپس تأیید عضویت"
@@ -946,32 +1038,16 @@ fun VpnScreen() {
                             VpnPage.SETTINGS -> "حریم خصوصی و گزارش‌ها"
                         }
                     },
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
-            }
-            if (membershipVerified) {
-                when (currentPage) {
-                    VpnPage.HOME -> TextButton(
-                        onClick = { navigateTo(VpnPage.SETTINGS) },
-                        modifier = Modifier.align(Alignment.CenterEnd)
-                    ) {
-                        Text("⚙ تنظیمات")
-                    }
-                    VpnPage.SERVERS, VpnPage.SETTINGS -> TextButton(
-                        onClick = { navigateBack() },
-                        modifier = Modifier.align(Alignment.CenterEnd)
-                    ) {
-                        Text("بازگشت")
-                    }
-                }
             }
         }
 
         if (!membershipVerified) {
             Column(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -1096,26 +1172,95 @@ fun VpnScreen() {
             }
         } else when (currentPage) {
             VpnPage.HOME -> {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.secondaryContainer
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                 ) {
-                    Text(
-                        text = when {
-                            isConnected -> "متصل"
-                            isConnecting -> "در حال اتصال"
-                            isTesting -> "در حال بررسی"
-                            else -> "آماده"
-                        },
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        style = MaterialTheme.typography.labelLarge
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (isConnected) MaterialTheme.colorScheme.secondaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                modifier = Modifier.size(8.dp),
+                                shape = RoundedCornerShape(50),
+                                color = if (isConnected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            ) {}
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    isConnected -> "اتصال امن فعال"
+                                    isConnecting -> "در حال اتصال"
+                                    isTesting -> "در حال یافتن سرور"
+                                    else -> "آمادهٔ اتصال"
+                                },
+                                color = if (isConnected) MaterialTheme.colorScheme.onSecondaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CommunityShortcut(
+                            modifier = Modifier.weight(1f),
+                            label = "ادمین",
+                            description = "ارتباط با ادمین MATIN VPN",
+                            mark = CommunityMark.ADMIN,
+                            tint = MaterialTheme.colorScheme.primary
+                        ) {
+                            openCommunityLink(context, "https://t.me/matin_poyani")
+                        }
+                        CommunityShortcut(
+                            modifier = Modifier.weight(1f),
+                            label = "تلگرام",
+                            description = "بازکردن کانال تلگرام MATIN VPN",
+                            mark = CommunityMark.TELEGRAM,
+                            tint = Color(0xFF27A7E7)
+                        ) {
+                            openCommunityLink(context, "https://t.me/vpn_free_iranin")
+                        }
+                        CommunityShortcut(
+                            modifier = Modifier.weight(1f),
+                            label = "اینستاگرام",
+                            description = "بازکردن صفحهٔ اینستاگرام MATIN VPN",
+                            mark = CommunityMark.INSTAGRAM,
+                            tint = Color(0xFFD62976)
+                        ) {
+                            openCommunityLink(context, "https://instagram.com/matinvpn_")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(30.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     )
@@ -1124,13 +1269,29 @@ fun VpnScreen() {
                         modifier = Modifier.fillMaxWidth().padding(18.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(62.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.13f),
+                                    RoundedCornerShape(22.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "✦",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
                         Text(
                             text = when {
-                                isConnected -> "اتصال شما امن است"
-                                isConnecting -> "در حال برقراری تونل…"
-                                else -> "به اینترنت آزاد متصل شوید"
+                                isConnected -> "شبکهٔ شما محافظت می‌شود"
+                                isConnecting -> "در حال ساخت تونل امن"
+                                else -> "یک اتصال امن، با یک لمس"
                             },
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(6.dp))
@@ -1144,18 +1305,65 @@ fun VpnScreen() {
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(18.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Card(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f)
+                                )
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                    Text(
+                                        "سرورهای سالم",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        serversList.size.toString(),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            Card(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f)
+                                )
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                    Text(
+                                        "پینگ Xray",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        selected?.configPingMs?.let { "$it ms" } ?: "—",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(18.dp))
                         Button(
                             onClick = { if (!isConnecting) toggleVpn() },
-                            enabled = isConnected || selectedServer != null,
-                            modifier = Modifier.fillMaxWidth().height(54.dp),
-                            shape = RoundedCornerShape(16.dp),
+                            enabled = isConnected ||
+                                (!isServerTestInProgress && selectedServer != null),
+                            modifier = Modifier.fillMaxWidth().height(58.dp),
+                            shape = RoundedCornerShape(20.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (isConnected) MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.primary
                             )
                         ) {
-                            if (isConnecting) {
+                            if (isConnecting || (isServerTestInProgress && !isConnected)) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
@@ -1165,6 +1373,7 @@ fun VpnScreen() {
                             }
                             Text(
                                 text = when {
+                                    isServerTestInProgress && !isConnected -> "چند لحظه صبر کنید"
                                     isConnecting -> "در حال اتصال"
                                     isConnected -> "قطع اتصال"
                                     else -> "اتصال به VPN"
@@ -1172,11 +1381,11 @@ fun VpnScreen() {
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(9.dp))
                         OutlinedButton(
                             onClick = { navigateTo(VpnPage.SERVERS) },
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp)
+                            shape = RoundedCornerShape(18.dp)
                         ) {
                             Text("انتخاب سرور و کشور · ${serversList.size}")
                         }
@@ -1187,7 +1396,7 @@ fun VpnScreen() {
                                 !isTestingSelectedConfig && testingServerId == null &&
                                 !isTesting && !isLoading,
                             modifier = Modifier.fillMaxWidth().height(48.dp),
-                            shape = RoundedCornerShape(16.dp)
+                            shape = RoundedCornerShape(18.dp)
                         ) {
                             if (isTestingSelectedConfig) {
                                 CircularProgressIndicator(
@@ -1214,15 +1423,33 @@ fun VpnScreen() {
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                     )
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp)) {
                         Text(
-                            text = if (isTesting) "بررسی سرورها · $testProgress"
+                            text = if (isTesting) "آزمایش Xray · $testProgress"
                             else configTestResult.ifBlank { "سرورهای تأییدشده: ${serversList.size}" },
-                            style = MaterialTheme.typography.bodyMedium
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
                         )
                         if (isLoading || isTesting) {
                             Spacer(Modifier.height(10.dp))
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            LinearProgressIndicator(
+                                progress = {
+                                    if (isTesting && scanTotal > 0) {
+                                        (scanCompleted.toFloat() / scanTotal).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (isTesting) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "$scanCompleted از $scanTotal نامزد آزمایش شد · $scanHealthy سرور سالم",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -1238,21 +1465,36 @@ fun VpnScreen() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                }
             }
 
             VpnPage.SERVERS -> {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "server-controls") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    "روش اتصال را انتخاب کن",
+                    "مدیریت سرورها",
                     modifier = Modifier.fillMaxWidth(),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold
                 )
-                Spacer(Modifier.height(6.dp))
-                OutlinedButton(
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "تا ۱۲۸ تست Xray هم‌زمان · همهٔ نامزدهای معتبر بررسی می‌شوند",
+                    modifier = Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
                     onClick = { scanRequest++ },
                     enabled = !isTesting && !isTestingSelectedConfig && !isLoading,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp)
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    shape = RoundedCornerShape(18.dp)
                 ) {
                     if (isTesting || isLoading) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -1260,9 +1502,19 @@ fun VpnScreen() {
                     }
                     Text(
                         if (isTesting || isLoading) "در حال جستجو و تست سرورها…"
-                        else "جستجو و تست سرورهای جدید"
+                        else "جستجوی سرورهای جدید"
                     )
                 }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = serverSearchQuery,
+                    onValueChange = { serverSearchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("جستجوی کشور یا سرور") },
+                    leadingIcon = { Text("⌕", style = MaterialTheme.typography.titleLarge) },
+                    shape = RoundedCornerShape(18.dp)
+                )
                 Spacer(Modifier.height(8.dp))
                 Card(
                     modifier = Modifier.fillMaxWidth().clickable {
@@ -1381,12 +1633,10 @@ fun VpnScreen() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                        }
+                    }
                     if (visibleServers.isEmpty()) {
-                        item {
+                        item(key = "empty-server-list") {
                             Text(
                                 text = if (isTesting) "در حال آزمایش سرورهای این کشور…"
                                 else "برای این کشور سرور سالمی در فهرست نیست.",
@@ -1491,6 +1741,21 @@ fun VpnScreen() {
             }
 
             VpnPage.SETTINGS -> {
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                Text(
+                    "حریم خصوصی و برنامه",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "تنظیمات گزارش‌گیری را هر زمان می‌توانید تغییر دهید.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 OutlinedButton(
                     onClick = {
                         runCatching {
@@ -1620,6 +1885,27 @@ fun VpnScreen() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                }
+            }
+        }
+        if (membershipVerified) {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                tonalElevation = 0.dp
+            ) {
+                listOf(
+                    Triple(VpnPage.HOME, "خانه", "⌂"),
+                    Triple(VpnPage.SERVERS, "سرورها", "◉"),
+                    Triple(VpnPage.SETTINGS, "تنظیمات", "⚙")
+                ).forEach { (page, label, icon) ->
+                    NavigationBarItem(
+                        selected = currentPage == page,
+                        onClick = { navigateTo(page) },
+                        icon = { Text(icon, style = MaterialTheme.typography.titleMedium) },
+                        label = { Text(label) },
+                        alwaysShowLabel = true
+                    )
+                }
             }
         }
     }
@@ -1682,45 +1968,7 @@ fun VpnScreen() {
         )
     }
 
-    pendingCrashReport?.let { crashReport ->
-        AlertDialog(
-            onDismissRequest = {
-                pendingCrashReport = null
-                showScanPrompt = true
-            },
-            title = { Text("گزارش توقف غیرمنتظرهٔ برنامه") },
-            text = {
-                Text("گزارش خطا روی گوشی ذخیره شده است. پیش از اشتراک‌گذاری، متن گزارش را بررسی کنید.")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, "MATIN VPN crash report")
-                        putExtra(Intent.EXTRA_TEXT, crashReport)
-                    }
-                    context.startActivity(
-                        Intent.createChooser(sendIntent, "ارسال گزارش خطا")
-                    )
-                    pendingCrashReport = null
-                    showScanPrompt = true
-                }) {
-                    Text("اشتراک‌گذاری گزارش")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    CrashReportStore.clear(context)
-                    pendingCrashReport = null
-                    showScanPrompt = true
-                }) {
-                    Text("پاک کردن گزارش")
-                }
-            }
-        )
-    }
-
-    if (showScanPrompt && pendingCrashReport == null) {
+    if (showScanPrompt) {
         AlertDialog(
             onDismissRequest = { showScanPrompt = false },
             title = { Text("جستجوی سرورهای جدید؟") },
@@ -1741,6 +1989,159 @@ fun VpnScreen() {
                 }
             }
         )
+    }
+
+    if (showCommunityPrompt) {
+        AlertDialog(
+            onDismissRequest = { showCommunityPrompt = false },
+            title = { Text("ما را دنبال کنید") },
+            text = {
+                Text(
+                    "برای دیدن تازه‌ترین خبرها، به کانال تلگرام و صفحهٔ اینستاگرام MATIN VPN سر بزنید."
+                )
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = {
+                        showCommunityPrompt = false
+                        openCommunityLink(context, "https://t.me/vpn_free_iranin")
+                    }) {
+                        Text("کانال تلگرام")
+                    }
+                    TextButton(onClick = {
+                        showCommunityPrompt = false
+                        openCommunityLink(context, "https://instagram.com/matinvpn_")
+                    }) {
+                        Text("اینستاگرام")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCommunityPrompt = false }) {
+                    Text("بعداً")
+                }
+            }
+        )
+    }
+}
+
+private fun openCommunityLink(context: android.content.Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (error: Exception) {
+        Log.e("VPN_MEMBERSHIP", "Could not open community link", error)
+        Toast.makeText(context, "باز کردن لینک ممکن نشد.", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+private fun CommunityShortcut(
+    modifier: Modifier,
+    label: String,
+    description: String,
+    mark: CommunityMark,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .clickable(onClick = onClick)
+            .padding(vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .background(tint.copy(alpha = 0.13f), RoundedCornerShape(16.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            CommunityLogo(mark, tint)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun CommunityLogo(mark: CommunityMark, tint: Color) {
+    val instagramBrush = Brush.linearGradient(
+        listOf(
+            Color(0xFFFEDA75),
+            Color(0xFFFA7E1E),
+            Color(0xFFD62976),
+            Color(0xFF962FBF),
+            Color(0xFF4F5BD5)
+        )
+    )
+    val cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow
+    Canvas(Modifier.size(25.dp)) {
+        val unit = size.width
+        when (mark) {
+            CommunityMark.ADMIN -> {
+                drawCircle(
+                    color = tint,
+                    radius = unit * 0.15f,
+                    center = Offset(unit * 0.5f, unit * 0.31f),
+                    style = Stroke(width = unit * 0.085f)
+                )
+                drawArc(
+                    color = tint,
+                    startAngle = 180f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(unit * 0.17f, unit * 0.43f),
+                    size = Size(unit * 0.66f, unit * 0.48f),
+                    style = Stroke(width = unit * 0.085f)
+                )
+            }
+            CommunityMark.TELEGRAM -> {
+                val plane = Path().apply {
+                    moveTo(unit * 0.08f, unit * 0.45f)
+                    lineTo(unit * 0.92f, unit * 0.12f)
+                    lineTo(unit * 0.72f, unit * 0.9f)
+                    lineTo(unit * 0.49f, unit * 0.62f)
+                    lineTo(unit * 0.36f, unit * 0.75f)
+                    lineTo(unit * 0.4f, unit * 0.55f)
+                    close()
+                }
+                drawPath(plane, tint)
+                drawLine(
+                    color = cutoutColor,
+                    start = Offset(unit * 0.4f, unit * 0.55f),
+                    end = Offset(unit * 0.92f, unit * 0.12f),
+                    strokeWidth = unit * 0.055f
+                )
+            }
+            CommunityMark.INSTAGRAM -> {
+                drawRoundRect(
+                    brush = instagramBrush,
+                    topLeft = Offset(unit * 0.1f, unit * 0.1f),
+                    size = Size(unit * 0.8f, unit * 0.8f),
+                    cornerRadius = CornerRadius(unit * 0.23f),
+                    style = Stroke(width = unit * 0.085f)
+                )
+                drawCircle(
+                    brush = instagramBrush,
+                    radius = unit * 0.2f,
+                    center = Offset(unit * 0.5f, unit * 0.5f),
+                    style = Stroke(width = unit * 0.08f)
+                )
+                drawCircle(
+                    color = Color(0xFFD62976),
+                    radius = unit * 0.055f,
+                    center = Offset(unit * 0.72f, unit * 0.29f)
+                )
+            }
+        }
     }
 }
 
